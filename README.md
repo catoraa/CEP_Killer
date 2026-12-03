@@ -19,9 +19,12 @@
 | 文件或目录 | 用途 |
 |---|---|
 | [`14th_b0_cep_patcher.py`](14th_b0_cep_patcher.py) | 主程序，执行 BIOS 定位、补丁和最终回读校验 |
+| [`fspm_semantic.py`](fspm_semantic.py) | FSP-M 控制流语义分析模块，主程序运行所必需 |
 | [`14th_b0_cep_checker.py`](14th_b0_cep_checker.py) | 安全回归检查器，验证定位、ABI、checksum 和 fail-closed 逻辑 |
 | [`requirements.txt`](requirements.txt) | 固定 Capstone 和 uefi_firmware Python 依赖 |
 | [`tools/`](tools/) | 随工具集提供的外部 EXE |
+
+`14th_b0_cep_patcher.py` 必须与 `fspm_semantic.py` 放在同一目录。
 
 主程序：[`14th_b0_cep_patcher.py`](14th_b0_cep_patcher.py)
 
@@ -49,7 +52,7 @@ bit1 = GT CEP
 
 | 阶段 | 模块 | 行为 |
 |---|---|---|
-| FSP-M | `SiInitPreMemFsp` | 必须找到唯一策略块，替换成固定 `0x901/1 data=3` 盲写 |
+| FSP-M | `SiInitPreMemFsp` | 优先使用固定结构识别；失败时启用控制流语义回退，再写入 `0x901/1 data=3` |
 | FSP-S | `SiInitFsp` | 只有发现原生 `0x801/0x901` 配对路径时才强制改写为关闭 |
 
 FSP-S 的处理规则：
@@ -68,6 +71,8 @@ FSP-S 的处理规则：
 - 源文件 SHA256 只用于报告追踪，不参与定位。
 - 使用 UEFIExtract 解包模块，并通过 GUID、模块边界和映像切片验证定位。
 - FSP-M 使用固定分支特征、Epilogue 和模块内映射定位替换块。
+- 固定识别失败时，按 `test [reg+0x1C],1`、双路径和唯一汇合点动态识别策略块。
+- 语义分析要求唯一 CEP provider、规范 `0x137/1` 调用和 IA/GT 证据，拒绝歧义路径。
 - 使用带栈状态的有界控制流分析证明 `[ebp-4]` 是局部变量槽。
 - 从原厂 `0x137/1` 调用动态解析 mailbox helper。
 - 验证 helper 的参数 ABI、所有可达返回路径和调用方栈清理方式。
@@ -209,6 +214,7 @@ SiInitFsp_<profile>_IA_GT_CEP_OFF.pe32
 - UEFIExtract 版本和版本覆盖状态。
 - 目标模块 GUID、base、size 和映像路径。
 - FSP-M TE/ROM 替换块、Epilogue、函数入口和 helper。
+- FSP-M 分析方法（`fixed` 或 `semantic_fallback`）及语义定位证据。
 - FSP-M helper 参数、返回路径和最大栈参数偏移。
 - FSP-M payload、新 call rel32 和完整反汇编。
 - FSP-S `patched` 或 `skipped`、原因及全部结构定位点。
@@ -230,18 +236,18 @@ Get-Content .\patch.report.json -Raw -Encoding UTF8 |
 而是验证 patcher 的关键安全逻辑：
 
 ```powershell
-14th_b0_cep_checker.py
+python 14th_b0_cep_checker.py -q
 ```
 
 静态检查：
 
 ```powershell
-python -m ruff format --check14th_b0_cep_patcher.py
-python -m ruff check 14th_b0_cep_patcher.py
-python -m py_compile 14th_b0_cep_patcher.py
+python -m ruff format --check 14th_b0_cep_patcher.py fspm_semantic.py 14th_b0_cep_checker.py
+python -m ruff check 14th_b0_cep_patcher.py fspm_semantic.py 14th_b0_cep_checker.py
+python -m py_compile 14th_b0_cep_patcher.py fspm_semantic.py 14th_b0_cep_checker.py
 ```
 
-当前测试覆盖：
+当前共 32 项测试，覆盖：
 
 - FFS Header/Header2
 - FFS File checksum
@@ -254,6 +260,8 @@ python -m py_compile 14th_b0_cep_patcher.py
 - FSP-S 单签名跳过
 - FSP-S 无效门控 fail-closed
 - FSP-S 保留指令位置
+- FSP-M 语义 policy gate 与动态汇合点
+- raw xref 边界和指令内部误报过滤
 
 ## 注意事项
 
