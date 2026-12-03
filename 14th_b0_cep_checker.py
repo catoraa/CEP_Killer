@@ -1,3 +1,4 @@
+
 from __future__ import annotations
 
 import importlib.util
@@ -168,6 +169,7 @@ def make_fsp_s_pe(
     include_801: bool = True,
     include_901: bool = True,
     valid_gate: bool = True,
+    epilogue_name: str = "leave-ret",
 ) -> bytes:
     pe = bytearray(0x800)
     pe[:2] = b"MZ"
@@ -196,7 +198,8 @@ def make_fsp_s_pe(
     helper_call = 0x335
     pe[helper_call] = 0xE8
     struct.pack_into("<i", pe, helper_call + 1, helper - (helper_call + 5))
-    pe[0x340:0x344] = cep.FSP_S_FUNCTION_EPILOGUE
+    shape = next(item for item in cep.FSP_S_FUNCTION_SHAPES if item[0] == epilogue_name)
+    pe[0x340 : 0x340 + len(shape[1])] = shape[1]
 
     gate_start = 0x40A
     parent_call = 0x430
@@ -251,7 +254,10 @@ class FspSPatchTests(unittest.TestCase):
             ],
             payload,
         )
-        self.assertEqual(payload[-6:], cep.FSP_S_PAYLOAD_SUFFIX)
+        self.assertEqual(
+            payload[-len(detection.payload_suffix) :],
+            detection.payload_suffix,
+        )
         preserved = detection.preserved_instruction
         start = detection.preserved_instruction_offset
         self.assertEqual(gate[:start], b"\x90" * start)
@@ -260,6 +266,44 @@ class FspSPatchTests(unittest.TestCase):
             gate[start + len(preserved) :],
             b"\x90" * (len(gate) - start - len(preserved)),
         )
+
+    def test_mov_esp_ebp_epilogue_uses_matching_payload_suffix(self) -> None:
+        pe = make_fsp_s_pe(epilogue_name="mov-esp-ebp-ret")
+        detection = cep.detect_fsp_s_patch(pe)
+        assert detection is not None
+
+        patched, payload, _, _, _ = cep.patch_fsp_s_pe(pe, detection)
+
+        self.assertEqual(detection.epilogue_name, "mov-esp-ebp-ret")
+        self.assertEqual(detection.epilogue, bytes.fromhex("5E 5B 8B E5 5D C3"))
+        self.assertEqual(
+            payload,
+            patched[
+                detection.injection_offset : detection.injection_offset + len(payload)
+            ],
+        )
+        self.assertEqual(
+            payload[-len(detection.payload_suffix) :],
+            detection.payload_suffix,
+        )
+        self.assertEqual(
+            len(payload),
+            len(cep.FSP_S_PAYLOAD_PREFIX) + 5 + len(detection.payload_suffix),
+        )
+
+
+class SemanticAnalysisTests(unittest.TestCase):
+    def test_policy_gate_is_found_from_semantics(self) -> None:
+        body = bytearray(0x40)
+        body[:8] = bytes.fromhex("F6 46 1C 01 75 02 90 90")
+        analyzer = cep.FspmSemanticAnalyzer(cep)
+
+        gates = analyzer.find_policy_gates(bytes(body), [(0, len(body))])
+
+        self.assertEqual(len(gates), 1)
+        self.assertEqual(gates[0].start, 0)
+        self.assertEqual(gates[0].zero_entry, 6)
+        self.assertEqual(gates[0].full_entry, 8)
 
 
 class ControlFlowTests(unittest.TestCase):

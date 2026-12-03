@@ -35,12 +35,15 @@ from typing import Iterable
 from capstone import CS_ARCH_X86, CS_GRP_JUMP, CS_MODE_32, Cs, CsError
 from capstone.x86 import X86_OP_IMM, X86_OP_MEM, X86_OP_REG
 
+from fspm_semantic import FspmSemanticAnalyzer
+
 try:
     from uefi_firmware import efi_compressor
 except ImportError:
     efi_compressor = None
 
 
+WORKSPACE = Path(__file__).resolve().parents[2]
 TOOL_DIR = Path(__file__).resolve().parent
 DEFAULT_UEFIEXTRACT = TOOL_DIR / "tools" / "UEFIExtract.exe"
 
@@ -50,12 +53,22 @@ FSP_S_MODULE_NAME = "SiInitFsp"
 FSP_S_MODULE_GUID = "80A845AC-210F-43B0-995B-477BE41AB4E8"
 FSP_S_MOV_EDX_801 = bytes.fromhex("BA 01 08 00 00")
 FSP_S_MOV_EDX_901 = bytes.fromhex("BA 01 09 00 00")
-FSP_S_FUNCTION_EPILOGUE = bytes.fromhex("5E 5B C9 C3")
+FSP_S_FUNCTION_SHAPES = (
+    (
+        "leave-ret",
+        bytes.fromhex("5E 5B C9 C3"),
+        bytes.fromhex("59 59 5E 5B C9 C3"),
+    ),
+    (
+        "mov-esp-ebp-ret",
+        bytes.fromhex("5E 5B 8B E5 5D C3"),
+        bytes.fromhex("59 59 5E 5B 8B E5 5D C3"),
+    ),
+)
 FSP_S_PARENT_GATE_BYTES = 0x26
 FSP_S_COMPRESSED_SECTION_HEADER_SIZE = 9
+FSP_S_COMPRESSION_PAD_SEEDS = 8
 FSP_S_PAYLOAD_PREFIX = bytes.fromhex("8D 4D F8 51 6A 03 33 C9 41 BA 01 09 00 00")
-FSP_S_PAYLOAD_SUFFIX = bytes.fromhex("59 59 5E 5B C9 C3")
-EXPECTED_FSP_S_PAYLOAD_SIZE = len(FSP_S_PAYLOAD_PREFIX) + 5 + len(FSP_S_PAYLOAD_SUFFIX)
 
 BRANCH_PREFIX = bytes.fromhex("F6 46 1C 01 75 04 33 C0 EB")
 CEP_OLD_CALL_PREFIX = bytes.fromhex("68 37 01 00 00 6A 01 E8")
@@ -132,6 +145,8 @@ class Analysis:
     replacement_hex: str
     block_start_rom: int
     block_end_rom_exclusive: int
+    analysis_method: str = "fixed"
+    semantic_evidence: dict[str, object] | None = None
 
 
 @dataclass
@@ -143,6 +158,9 @@ class FspSResult:
     function_start: int | None = None
     injection_offset: int | None = None
     function_end: int | None = None
+    epilogue_name: str | None = None
+    epilogue_hex: str | None = None
+    payload_size: int | None = None
     helper: int | None = None
     helper_call_site: int | None = None
     helper_return_count: int | None = None
@@ -185,6 +203,9 @@ class FspSDetection:
     preserved_instruction_text: str
     helper_return_count: int
     helper_max_argument_offset: int
+    epilogue_name: str
+    epilogue: bytes
+    payload_suffix: bytes
 
 
 def sha256_bytes(data: bytes) -> str:
@@ -1053,6 +1074,148 @@ def resolve_cep_helper(
     )
 
 
+def build_semantic_analysis(
+    rom: bytes,
+    profile: dict[str, object],
+    module: ModuleInfo,
+    te_body: bytes,
+    ffs_info: FfsHeaderInfo,
+    text_ranges: list[tuple[int, int]],
+    fixed_error: PatchError,
+) -> Analysis:
+    analyzer = FspmSemanticAnalyzer(sys.modules[__name__])
+    regions, failures = analyzer.find_regions(te_body, text_ranges)
+    if len(regions) != 1:
+        detail = "; ".join(failures[:8]) or "no semantic candidates"
+        raise PatchError(
+            f"Fixed FSP-M policy block was not found ({fixed_error}); "
+            f"semantic analysis found {len(regions)} candidates: {detail}"
+        )
+
+    region = regions[0]
+    function_start, frame_depth = validate_status_buffer_frame(
+        te_body,
+        region.gate.start,
+        text_ranges,
+    )
+    external_xrefs = validate_no_external_xrefs(
+        te_body,
+        region.gate.start,
+        region.join,
+        text_ranges,
+    )
+    (
+        helper_ret_offset,
+        helper_ret_instruction,
+        helper_return_count,
+        helper_max_argument_offset,
+    ) = analyze_helper_returns(
+        te_body,
+        region.cep_call.helper,
+        text_ranges,
+    )
+    if helper_max_argument_offset > 0x14:
+        raise PatchError("Semantic CEP helper exceeds the four-argument ABI")
+
+    call_site = region.gate.start + CALL_OFFSET_IN_PAYLOAD
+    new_rel32 = region.cep_call.helper - (call_site + 5)
+    if not (-0x80000000 <= new_rel32 <= 0x7FFFFFFF):
+        raise PatchError(f"Semantic rel32 out of range: {new_rel32}")
+    payload = PAYLOAD_PREFIX + b"\xe8" + struct.pack("<i", new_rel32) + PAYLOAD_SUFFIX
+    if len(payload) != EXPECTED_PAYLOAD_SIZE:
+        raise PatchError("Semantic payload size mismatch")
+    if len(payload) > region.block_size:
+        raise PatchError(
+            f"Semantic payload {len(payload):#x} exceeds block {region.block_size:#x}"
+        )
+    replacement = payload + b"\x90" * (region.block_size - len(payload))
+
+    rom_te_base = map_te_to_rom(rom, te_body, module)
+    block_start_rom = rom_te_base + region.gate.start
+    block_end_rom = rom_te_base + region.join
+    module_end = module.base + module.size
+    if not (
+        module.base <= rom_te_base
+        and block_start_rom >= module.base
+        and block_end_rom <= module_end
+    ):
+        raise PatchError("Semantic patch block is outside the target FFS module")
+
+    semantic_evidence: dict[str, object] = {
+        "policy_gate": {
+            "start": region.gate.start,
+            "test_hex": region.gate.test_bytes,
+            "branch_hex": region.gate.branch_bytes,
+            "zero_entry": region.gate.zero_entry,
+            "full_entry": region.gate.full_entry,
+        },
+        "policy_zero_path": {
+            "start": region.zero_path.start,
+            "instruction_count": len(region.zero_path.instructions),
+            "terminals": region.zero_path.terminals,
+            "calls": region.zero_path.calls,
+        },
+        "policy_full_path": {
+            "start": region.full_path.start,
+            "instruction_count": len(region.full_path.instructions),
+            "terminals": region.full_path.terminals,
+            "calls": region.full_path.calls,
+        },
+        "join": region.join,
+        "provider": {
+            "start": region.provider.start,
+            "instruction_count": len(region.provider.instructions),
+            "command_37_family_count": region.provider.command_37_family_count,
+            "zero_provider_call_site": region.zero_provider_call_site,
+            "full_provider_call_site": region.full_provider_call_site,
+        },
+        "selected_cep_call": {
+            "call_site": region.cep_call.call_site,
+            "helper": region.cep_call.helper,
+            "pushes_hex": region.cep_call.pushes_hex,
+            "ia_gt_evidence": region.cep_call.ia_gt_evidence,
+        },
+    }
+
+    return Analysis(
+        profile_code=str(profile["code"]),
+        profile_description=str(profile["description"]),
+        profile_resolution="semantic_fallback",
+        source_sha256=sha256_bytes(rom),
+        module=module,
+        te_body_size=len(te_body),
+        rom_te_base=rom_te_base,
+        block_start_te=region.gate.start,
+        epilogue_te=region.join,
+        block_size=region.block_size,
+        epilogue_asm=f"semantic policy join at {region.join:#x}",
+        old_cep_call_te=region.cep_call.call_site,
+        helper_argument_count=len(region.cep_call.pushes_hex),
+        helper_arguments=list(region.cep_call.pushes_hex),
+        helper_max_argument_offset=helper_max_argument_offset,
+        helper_te=region.cep_call.helper,
+        helper_ret_offset_te=helper_ret_offset,
+        helper_ret_instruction=helper_ret_instruction,
+        helper_return_count=helper_return_count,
+        function_start_te=function_start,
+        frame_depth_at_block=frame_depth,
+        status_pointer_frame_offset=-4,
+        external_xref_count=len(external_xrefs),
+        ffs_header_size=ffs_info.header_size,
+        ffs_file_checksum_offset_rom=(
+            module.base + 0x11 if ffs_info.uses_file_checksum else None
+        ),
+        new_call_site_te=call_site,
+        new_rel32=new_rel32,
+        payload_hex=payload.hex(" ").upper(),
+        replacement_hex=replacement.hex(" ").upper(),
+        block_start_rom=block_start_rom,
+        block_end_rom_exclusive=block_end_rom,
+        analysis_method="semantic",
+        semantic_evidence=semantic_evidence,
+    )
+
+
 def build_analysis(
     rom: bytes,
     profile: dict[str, object],
@@ -1063,12 +1226,23 @@ def build_analysis(
     rom_te_base = map_te_to_rom(rom, te_body, module)
     text_ranges = te_text_ranges(te_body)
 
-    (
-        block_start,
-        epilogue,
-        block_size,
-        epilogue_asm,
-    ) = find_policy_block(te_body, text_ranges)
+    try:
+        (
+            block_start,
+            epilogue,
+            block_size,
+            epilogue_asm,
+        ) = find_policy_block(te_body, text_ranges)
+    except PatchError as fixed_error:
+        return build_semantic_analysis(
+            rom,
+            profile,
+            module,
+            te_body,
+            ffs_info,
+            text_ranges,
+            fixed_error,
+        )
 
     function_start, frame_depth = validate_status_buffer_frame(
         te_body,
@@ -1424,13 +1598,18 @@ def detect_fsp_s_patch(pe: bytes) -> FspSDetection | None:
                 break
         if function_end < 0:
             continue
-        if (
-            function_end < len(FSP_S_FUNCTION_EPILOGUE)
-            or pe[function_end - len(FSP_S_FUNCTION_EPILOGUE) : function_end]
-            != FSP_S_FUNCTION_EPILOGUE
-        ):
+        shape_matches = []
+        for shape_name, epilogue, payload_suffix in FSP_S_FUNCTION_SHAPES:
+            if (
+                function_end >= len(epilogue)
+                and pe[function_end - len(epilogue) : function_end] == epilogue
+            ):
+                shape_matches.append((shape_name, epilogue, payload_suffix))
+        if len(shape_matches) != 1:
             continue
-        if injection_offset + EXPECTED_FSP_S_PAYLOAD_SIZE > function_end:
+        epilogue_name, epilogue, payload_suffix = shape_matches[0]
+        payload_size = len(FSP_S_PAYLOAD_PREFIX) + 5 + len(payload_suffix)
+        if injection_offset + payload_size > function_end:
             continue
 
         parent_calls = find_direct_call_refs(pe, function_start)
@@ -1513,6 +1692,9 @@ def detect_fsp_s_patch(pe: bytes) -> FspSDetection | None:
                 preserved_instruction_text=(f"{load.mnemonic} {load.op_str}".strip()),
                 helper_return_count=helper_return_count,
                 helper_max_argument_offset=helper_max_argument_offset,
+                epilogue_name=epilogue_name,
+                epilogue=epilogue,
+                payload_suffix=payload_suffix,
             )
         )
 
@@ -1548,9 +1730,13 @@ def build_fsp_s_payload(detection: FspSDetection) -> bytes:
     if not (-0x80000000 <= rel32 <= 0x7FFFFFFF):
         raise PatchError("FSP-S helper call rel32 is out of range")
     payload = (
-        FSP_S_PAYLOAD_PREFIX + b"\xe8" + struct.pack("<i", rel32) + FSP_S_PAYLOAD_SUFFIX
+        FSP_S_PAYLOAD_PREFIX
+        + b"\xe8"
+        + struct.pack("<i", rel32)
+        + detection.payload_suffix
     )
-    if len(payload) != EXPECTED_FSP_S_PAYLOAD_SIZE:
+    expected_size = len(FSP_S_PAYLOAD_PREFIX) + 5 + len(detection.payload_suffix)
+    if len(payload) != expected_size:
         raise PatchError("FSP-S payload size mismatch")
     return payload
 
@@ -1604,17 +1790,23 @@ def find_compression_balance_pad(
     pad_end: int,
     target_size: int,
 ) -> tuple[bytearray, int]:
-    seed = b"CEPPAD"
-    for pad_size in range(pad_end - pad_start + 1):
-        candidate = bytearray(image)
-        candidate[pad_start:pad_end] = b"\x90" * (pad_end - pad_start)
-        candidate[pad_start : pad_start + pad_size] = deterministic_pad(seed, pad_size)
-        compressed = efi_compressor.EfiCompress(
-            bytes(candidate),
-            len(candidate),
-        )
-        if len(compressed) == target_size:
-            return candidate, pad_size
+    for seed_index in range(FSP_S_COMPRESSION_PAD_SEEDS):
+        seed = b"CEPPAD"
+        if seed_index:
+            seed += struct.pack("<I", seed_index)
+        for pad_size in range(pad_end - pad_start + 1):
+            candidate = bytearray(image)
+            candidate[pad_start:pad_end] = b"\x90" * (pad_end - pad_start)
+            candidate[pad_start : pad_start + pad_size] = deterministic_pad(
+                seed,
+                pad_size,
+            )
+            compressed = efi_compressor.EfiCompress(
+                bytes(candidate),
+                len(candidate),
+            )
+            if len(compressed) == target_size:
+                return candidate, pad_size
     raise PatchError("Could not balance FSP-S compressed stream to original size")
 
 
@@ -1801,6 +1993,9 @@ def patch_fsp_s_if_supported(
         function_start=detection.function_start,
         injection_offset=detection.injection_offset,
         function_end=detection.function_end,
+        epilogue_name=detection.epilogue_name,
+        epilogue_hex=detection.epilogue.hex(" ").upper(),
+        payload_size=len(payload),
         helper=detection.helper,
         helper_call_site=detection.helper_call_site,
         helper_return_count=detection.helper_return_count,
@@ -2181,6 +2376,7 @@ def main(argv: Iterable[str] | None = None) -> int:
         print(f"Profile: {analysis.profile_code}")
         print(f"Description: {analysis.profile_description}")
         print(f"Profile resolution: {analysis.profile_resolution}")
+        print(f"FSP-M analysis: {analysis.analysis_method}")
         print("SHA256 allowlist: none (source hash is traceability only)")
         print("Hardware compatibility: unverified")
         print(f"UEFIExtract: {uefiextract_version}")
@@ -2222,6 +2418,12 @@ def main(argv: Iterable[str] | None = None) -> int:
                 f"0x901@{fsp_s_result.mov_901_site:#x}, "
                 f"helper@{fsp_s_result.helper:#x}, "
                 f"gate@{fsp_s_result.gate_start:#x}"
+            )
+            print(
+                "FSP-S epilogue: "
+                f"{fsp_s_result.epilogue_name} "
+                f"({fsp_s_result.epilogue_hex}), "
+                f"payload {fsp_s_result.payload_size} bytes"
             )
             print(f"FSP-S payload: {fsp_s_result.payload_hex}")
             if fsp_s_result.compressed_size_before is not None:
